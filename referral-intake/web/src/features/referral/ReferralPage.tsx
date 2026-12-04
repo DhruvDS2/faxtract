@@ -8,15 +8,16 @@ import { SplitPane } from "@/components/SplitPane";
 import { EmptyState, ErrorState } from "@/components/States";
 import { Button } from "@/components/ui/button";
 import { useHotkeys } from "@/lib/hotkeys";
-import { DURATION_MS, useMotionPrefs } from "@/lib/motion";
+import { useMotionPrefs } from "@/lib/motion";
 import { STATUS, unnamedLabel } from "@/lib/status";
+import { Checks } from "./Checks";
 import { DetailHeader, useBackToQueue } from "./DetailHeader";
 import type { FocusRequest } from "./FaxViewer";
 import { FaxPageSkeleton } from "./FaxPageSkeleton";
 import { fieldMeta } from "./fields";
 import { FieldsPanel, FieldsSkeleton, rowId } from "./FieldsPanel";
 import { notify } from "./notify";
-import { ACK_ID, Panels, panelDomId } from "./Panels";
+import { Panels, panelDomId } from "./Panels";
 import { blockingReasons, reviewReasons, type ReasonTarget } from "./reasons";
 import { RejectDialog } from "./RejectDialog";
 import { statusView, summaryView } from "./statusView";
@@ -119,12 +120,9 @@ function ReferralView({ id, record, summary }: ViewProps) {
   const editor = useFieldEditor(id, record);
   const actions = useReviewActions(id, record);
   const flow = useApproveFlow(id, record, () => {
-    // The order went out: open the HL7 panel to the ACK.
+    // The order went out: open the HL7 panel. No scroll: the checks row at the top
+    // already reads "ORM sent · ACK AA", and the fields stay in view beside it.
     setPanel("order");
-    window.setTimeout(
-      () => document.getElementById(ACK_ID)?.scrollIntoView({ block: "nearest", behavior: reduce ? "auto" : "smooth" }),
-      DURATION_MS.panel,
-    );
   });
 
   const reasons = useMemo(() => (record ? reviewReasons(record) : []), [record]);
@@ -221,6 +219,7 @@ function ReferralView({ id, record, summary }: ViewProps) {
     <FieldsSkeleton />
   ) : (
     <>
+      <Checks record={record} trace={trace} flow={flow.view} onGo={go} />
       {processing ? (
         <ReadingTheFax record={record} trace={trace} />
       ) : (
