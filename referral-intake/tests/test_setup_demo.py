@@ -57,13 +57,13 @@ def test_service_specs_follow_the_demo_contract(demo_dirs):
     api, ris, web = specs["api"], specs["ris"], specs["web"]
     assert api["env"]["DATABASE_URL"] == "postgresql+psycopg://postgres@127.0.0.1:55432/faxtract"
     assert (api["env"]["PIPELINE"], api["env"]["EXTRACTOR"], api["env"]["REPLAY_PACE_S"]) == ("graph", "replay", "12")
-    assert api["cmd"][-4:] == ["--host", "127.0.0.1", "--port", "8000"] and "app.main:app" in api["cmd"]
+    assert api["cmd"][-4:] == ["--host", "127.0.0.1", "--port", "8300"] and "app.main:app" in api["cmd"]
     assert ris["env"]["RIS_FAULT_LAST_NAMES"] == "Petrov"
     for spec in (api, ris):
         assert (spec["env"]["RIS_MLLP_HOST"], spec["env"]["RIS_MLLP_PORT"]) == ("127.0.0.1", "2575")
         assert spec["env"]["RIS_STORE_PATH"] == str(demo_dirs / "ris_orders.json")  # API's in_ris == RIS store
     assert api["env"]["UPLOADS_DIR"] == str(demo_dirs / "uploads")
-    assert web["cmd"][:3] == ["npm", "run", "dev"] and web["env"] == {"WEB_PORT": "5173", "API_URL": "http://127.0.0.1:8000"}
+    assert web["cmd"][:3] == ["npm", "run", "dev"] and web["env"] == {"WEB_PORT": "4300", "API_URL": "http://127.0.0.1:8300"}
     # every env var the demo sets for the Python services is a CONTRACTS section 3 variable
     from tests.test_setup_env import CONTRACT_VARS
 

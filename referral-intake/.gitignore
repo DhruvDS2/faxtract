@@ -19,3 +19,6 @@ dist/
 *.tsbuildinfo
 web/test-results/
 web/playwright-report/
+
+# The fresh fax make demo stages for the live upload
+demo-drop/

@@ -1,9 +1,11 @@
 """The one-command demo (CONTRACTS section 12). The Makefile drives it:
 
     make demo        venv + npm ci, then `python -m scripts.demo up`
+    make demo-reset  `python -m scripts.demo reset` (a running demo back to its seeded state)
     make demo-stop   `python -m scripts.demo stop` (services and the demo Postgres)
 
-    python -m scripts.demo up [--keep-going] [--skip-seed]
+    python -m scripts.demo up [--keep-going] [--skip-seed] [--full-seed] [--api-port N ...]
+    python -m scripts.demo reset [--full-seed]
     python -m scripts.demo stop | status | clean
     python -m scripts.demo pg-up | pg-stop | pg-url
     python -m scripts.demo bootstrap
@@ -19,15 +21,32 @@
   3. bootstrap (scripts/bootstrap.py): init_db, index policy chunks, graph.service.setup();
   4. corpus: corpus/build_fixtures.py, then generate_faxes.py --seed 42 --count 60
      (skipped when corpus/out already holds the 60 faxes);
-  5. picks the RIS fault name: one seeded fax that auto-approves under replay;
-  6. starts the mock RIS on :2575, the API on :8000 (PIPELINE=graph EXTRACTOR=replay
-     REPLAY_PACE_S=12) and the web dev server on :5173. Logs go to .demo/logs/<name>.log
+  5. reset: stops an older demo's services, then clears the referral data (referrals,
+     ris_sends, trace_events, corrections, the LangGraph checkpoints; never policy_chunks),
+     the RIS order store and .demo/uploads, and stages FRESH_FAX in demo-drop/;
+  6. RIS fault: none for the small seed; for --full-seed, one seeded fax that
+     auto-approves under replay (its ORM gets MSA|AE);
+  7. starts the mock RIS on :2575, the API on :8300 (PIPELINE=graph EXTRACTOR=replay
+     REPLAY_PACE_S=12) and the web dev server on :4300. Logs go to .demo/logs/<name>.log
      and pids to .demo/run/;
-  7. seeds through the HTTP API (scripts/seed_demo.py);
-  8. prints the URL to open.
+  8. seeds through the HTTP API (scripts/seed_demo.py): the small profile (8 referrals),
+     or the 57-referral mix with --full-seed. With DEMO_REPLAY=0 and ANTHROPIC_API_KEY set,
+     the API is then restarted with EXTRACTOR=claude (the seed itself always replays,
+     so the seeded rows are the same either way);
+  9. prints the URL and the fresh fax to upload.
 
-Everything the demo writes lives in .demo/ (which ignores itself). `make demo-clean`
-removes it. Stdlib only at import, so `stop` works without the venv.
+`reset` does steps 5, 6 and 8 against the running services (the RIS is restarted, so it
+holds no orders; the API and web keep running). --skip-seed skips the reset too and
+keeps whatever data is there.
+
+DEMO_REPLAY (environment): 1, the default, serves the recorded Claude extractions in
+evals/extraction_eval.json at their recorded latency (capped at REPLAY_PACE_S=12 s);
+0 runs live Claude extraction when ANTHROPIC_API_KEY is in the environment, and warns
+and falls back to replay when it is not.
+
+Everything the demo writes lives in .demo/ (which ignores itself), except the staged fax in
+demo-drop/ (gitignored). `make demo-clean` removes .demo/. Stdlib only at import, so `stop`
+works without the venv.
 """
 from __future__ import annotations
 
@@ -52,11 +71,16 @@ RUN = DEMO / "run"
 STATE = DEMO / "state.json"
 WEB = ROOT / "web"
 CORPUS = ROOT / "corpus" / "out"
+DROP = ROOT / "demo-drop"  # the fresh fax for the live upload (gitignored, outside .demo/ so it is easy to find)
+# What a reset clears: every table that holds referral data. Never policy_chunks (the policy
+# index) or checkpoint_migrations (LangGraph's schema version).
+DATA_TABLES = ("ris_sends", "corrections", "trace_events", "referrals",
+               "checkpoint_writes", "checkpoint_blobs", "checkpoints")
 
 HOST = "127.0.0.1"
-# CONTRACTS section 1 demo defaults. `up --api-port ...` overrides them (e.g. when another
-# project holds :8000); the choice is saved in .demo/state.json for stop/status/seed.
-DEFAULT_PORTS = {"pg": 55432, "api": 8000, "ris": 2575, "web": 5173}
+# Demo defaults. `up --api-port ...` overrides them (e.g. when another project holds
+# :8300); the choice is saved in .demo/state.json for stop/status/seed/reset.
+DEFAULT_PORTS = {"pg": 55432, "api": 8300, "ris": 2575, "web": 4300}
 PG_PORT = API_PORT = RIS_PORT = WEB_PORT = 0
 DEMO_DB_URL = API_URL = WEB_URL = ""
 
@@ -467,6 +491,10 @@ def build_corpus() -> None:
 
 
 def pick_fault(state: dict) -> str:
+    if state.get("seed_profile", "small") != "full":
+        state["ris_fault_last_names"] = ""
+        say("    none: the small seed has no RIS faults (RIS_FAULT_LAST_NAMES unset)")
+        return ""
     from scripts.seed_demo import HOLD_BACK, plan_fault_last_name
 
     pick = plan_fault_last_name(CORPUS, HOLD_BACK)
@@ -480,7 +508,23 @@ def pick_fault(state: dict) -> str:
     return name
 
 
-def service_specs(db_url: str, fault: str) -> dict:
+def choose_extractor() -> str:
+    """DEMO_REPLAY=1 (default): replay. DEMO_REPLAY=0: claude, if ANTHROPIC_API_KEY is in the
+    environment (the shell's, not a .env file); otherwise a warning and replay."""
+    raw = os.environ.get("DEMO_REPLAY", "1").strip().lower()
+    if raw in ("", "1", "true", "yes", "on"):
+        return "replay"
+    if raw not in ("0", "false", "no", "off"):
+        say(f"    WARNING: DEMO_REPLAY={raw!r} is not 0 or 1; using replay")
+        return "replay"
+    if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
+        say("    WARNING: DEMO_REPLAY=0 asks for live Claude extraction, but ANTHROPIC_API_KEY is not in the "
+            "environment; falling back to replay (the recorded run in evals/extraction_eval.json)")
+        return "replay"
+    return "claude"
+
+
+def service_specs(db_url: str, fault: str, extractor: str = "replay") -> dict:
     py = sys.executable
     ris_env = {"RIS_MLLP_HOST": HOST, "RIS_MLLP_PORT": str(RIS_PORT),
                "RIS_STORE_PATH": str(DEMO / "ris_orders.json")}
@@ -489,7 +533,7 @@ def service_specs(db_url: str, fault: str) -> dict:
                 "env": {**ris_env, "RIS_FAULT_LAST_NAMES": fault}},
         "api": {"cmd": [py, "-m", "uvicorn", "app.main:app", "--host", HOST, "--port", str(API_PORT)],
                 "cwd": str(ROOT), "port": API_PORT,
-                "env": {**ris_env, "DATABASE_URL": db_url, "PIPELINE": "graph", "EXTRACTOR": "replay",
+                "env": {**ris_env, "DATABASE_URL": db_url, "PIPELINE": "graph", "EXTRACTOR": extractor,
                         "REPLAY_PACE_S": "12", "UPLOADS_DIR": str(DEMO / "uploads")}},
         "web": {"cmd": ["npm", "run", "dev", "--", "--host", HOST], "cwd": str(WEB), "port": WEB_PORT,
                 "env": {"WEB_PORT": str(WEB_PORT), "API_URL": API_URL}},
@@ -518,25 +562,7 @@ def start_services(state: dict, specs: dict) -> list[str]:
     wait_port(RIS_PORT, 20, "ris")
     say(f"    ris  pid {pid}  MLLP {HOST}:{RIS_PORT}  (log .demo/logs/ris.log)")
 
-    pid = start_service("api", specs["api"])
-    deadline = time.monotonic() + 120
-    while True:
-        status, body = http_get(f"{API_URL}/health")
-        if status == 200:
-            say(f"    api  pid {pid}  {API_URL}  /health: {body.strip()[:160]}")
-            break
-        if status == 404 and http_get(f"{API_URL}/openapi.json")[0] == 200:
-            msg = (f"the API is up but GET /health is 404: {API_URL} is still the old v1 app/main.py "
-                   "(Lane A's CONTRACTS section 5 API is not on this branch)")
-            warnings.append(msg)
-            say(f"    api  pid {pid}  {API_URL}  WARNING: {msg}")
-            break
-        if service_pid("api") is None:
-            raise DemoError(f"the API exited during startup\n{tail(LOGS / 'api.log', 40)}")
-        if time.monotonic() > deadline:
-            raise DemoError(f"the API did not answer {API_URL}/health within 120s (last: {status} {body[:120]})\n"
-                            f"{tail(LOGS / 'api.log', 40)}")
-        time.sleep(0.5)
+    warnings += wait_api(start_service("api", specs["api"]))
 
     pid = start_service("web", specs["web"])
     deadline = time.monotonic() + 90
@@ -554,17 +580,150 @@ def start_services(state: dict, specs: dict) -> list[str]:
     return warnings
 
 
-def run_seed(state: dict) -> None:
+def wait_api(pid: int, timeout: float = 120.0) -> list[str]:
+    """Wait for the API's /health; returns warnings (an API without /health)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        status, body = http_get(f"{API_URL}/health")
+        if status == 200:
+            say(f"    api  pid {pid}  {API_URL}  /health: {body.strip()[:160]}")
+            return []
+        if status == 404 and http_get(f"{API_URL}/openapi.json")[0] == 200:
+            msg = (f"the API is up but GET /health is 404: {API_URL} is still the old v1 app/main.py "
+                   "(Lane A's CONTRACTS section 5 API is not on this branch)")
+            say(f"    api  pid {pid}  {API_URL}  WARNING: {msg}")
+            return [msg]
+        if service_pid("api") is None:
+            raise DemoError(f"the API exited during startup\n{tail(LOGS / 'api.log', 40)}")
+        if time.monotonic() > deadline:
+            raise DemoError(f"the API did not answer {API_URL}/health within {timeout:.0f}s "
+                            f"(last: {status} {body[:120]})\n{tail(LOGS / 'api.log', 40)}")
+        time.sleep(0.25)
+
+
+def api_health() -> dict:
+    status, body = http_get(f"{API_URL}/health")
+    try:
+        return json.loads(body) if status == 200 else {}
+    except ValueError:
+        return {}
+
+
+def set_api_extractor(state: dict, extractor: str) -> None:
+    """Restart the API with EXTRACTOR=extractor unless it already runs with it."""
+    spec = state.get("services", {}).get("api")
+    if not spec or spec["env"].get("EXTRACTOR") == extractor:
+        return
+    spec["env"]["EXTRACTOR"] = extractor
+    save_state(state)
+    say(f"    restarting the API with EXTRACTOR={extractor}")
+    stop_service("api")
+    deadline = time.monotonic() + 10
+    while port_open(API_PORT) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    wait_api(start_service("api", spec))
+
+
+def restart_ris(state: dict) -> None:
+    """Stop the RIS and start it again with the profile's fault setting (so it holds no
+    orders and has no fault left over from another profile); waits until the API sees it."""
+    spec = state.get("services", {}).get("ris")
+    if not spec:
+        raise DemoError("no RIS in .demo/state.json: start the demo with `make demo`")
+    spec["env"]["RIS_FAULT_LAST_NAMES"] = state.get("ris_fault_last_names", "")
+    save_state(state)
+    DemoRisControl(spec).stop()
+    pid = start_service("ris", spec)
+    wait_port(RIS_PORT, 20, "ris")
+    deadline = time.monotonic() + 15
+    while api_health().get("ris") != "up":
+        if time.monotonic() > deadline:
+            raise DemoError(f"restarted the RIS on :{RIS_PORT} but the API's /health does not report it up")
+        time.sleep(0.2)
+    fault = spec["env"]["RIS_FAULT_LAST_NAMES"]
+    say(f"    ris  pid {pid}  MLLP {HOST}:{RIS_PORT}  " + (f"RIS_FAULT_LAST_NAMES={fault}" if fault else "no faults"))
+
+
+def wait_until_settled(timeout: float = 45.0) -> None:
+    """Before clearing the tables under a running API: let any upload still in the pipeline
+    finish, or its result would be written back after the reset."""
+    import httpx
+
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            rows = httpx.get(f"{API_URL}/referrals", timeout=10).json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise DemoError(f"GET {API_URL}/referrals failed: {exc}") from exc
+        busy = [r.get("source_name") or r["id"] for r in rows if r.get("status") == "processing"]
+        if not busy:
+            return
+        if time.monotonic() > deadline:
+            raise DemoError(f"still processing after {timeout:.0f}s: {', '.join(busy)}; try again in a moment")
+        say(f"    waiting for {len(busy)} referral(s) still in the pipeline: {', '.join(busy)}")
+        time.sleep(1.0)
+
+
+def _libpq_url(url: str) -> str:
+    """postgresql+psycopg://... (SQLAlchemy) -> postgresql://... (psycopg)."""
+    scheme, sep, rest = url.partition("://")
+    return f"postgresql{sep}{rest}" if scheme.startswith("postgres") else url
+
+
+def reset_data(db_url: str) -> None:
+    """Clear every referral (DATA_TABLES), the RIS order store and the uploads."""
+    try:
+        import psycopg
+    except ImportError as exc:
+        raise DemoError("psycopg is not installed in this Python; run `make demo` (it creates .venv)") from exc
+    try:
+        with psycopg.connect(_libpq_url(db_url), autocommit=True, connect_timeout=5) as conn:
+            conn.execute("set lock_timeout = '15s'")
+            have = {r[0] for r in conn.execute(
+                "select table_name from information_schema.tables "
+                "where table_schema = current_schema() and table_name = any(%s)", (list(DATA_TABLES),))}
+            n = conn.execute("select count(*) from referrals").fetchone()[0] if "referrals" in have else 0
+            tables = [t for t in DATA_TABLES if t in have]
+            if tables:
+                conn.execute(f"truncate {', '.join(tables)} restart identity")
+    except psycopg.Error as exc:
+        raise DemoError(f"could not clear the referral tables in {redact(db_url)}: {exc}") from exc
+    (DEMO / "ris_orders.json").unlink(missing_ok=True)
+    uploads = DEMO / "uploads"
+    if uploads.is_dir() and uploads.resolve().parent == DEMO.resolve():
+        shutil.rmtree(uploads)
+    say(f"    cleared {n} referral(s) and their sends, traces, corrections and checkpoints "
+        f"({', '.join(tables) or 'no tables yet'}); the RIS order store; .demo/uploads")
+
+
+def stage_fresh_fax(state: dict) -> Path:
+    from scripts.seed_demo import FRESH_FAX
+
+    src = CORPUS / f"{FRESH_FAX}.pdf"
+    if not src.exists():
+        raise DemoError(f"{src} is missing: run `python corpus/generate_faxes.py --seed 42 --count 60`")
+    DROP.mkdir(exist_ok=True)
+    dest = DROP / src.name  # keep the name: replay finds the recorded extraction by it
+    shutil.copyfile(src, dest)
+    state["fresh_fax"] = str(dest)
+    say(f"    fresh fax staged: {dest}")
+    return dest
+
+
+def run_seed(state: dict, strict: bool = True) -> None:
     import httpx
 
     from scripts import seed_demo
 
     spec = state.get("services", {}).get("ris")
+    log = lambda m: say("    " + m if m else "")  # noqa: E731
     with httpx.Client(base_url=API_URL, timeout=httpx.Timeout(60.0, connect=5.0)) as client:
         try:
-            report = seed_demo.seed(seed_demo.Api(client), CORPUS, ris=DemoRisControl(spec) if spec else None,
-                                    fault_names=(state.get("ris_fault_last_names") or "").split(","),
-                                    log=lambda m: say("    " + m if m else ""))
+            if state.get("seed_profile", "small") == "small":
+                report = seed_demo.seed_small(seed_demo.Api(client), CORPUS, strict=strict, log=log)
+            else:
+                report = seed_demo.seed(seed_demo.Api(client), CORPUS, ris=DemoRisControl(spec) if spec else None,
+                                        fault_names=(state.get("ris_fault_last_names") or "").split(","), log=log)
         except seed_demo.SeedError as exc:
             raise DemoError(str(exc)) from exc
     if not report.ok:
@@ -572,23 +731,54 @@ def run_seed(state: dict) -> None:
         raise DemoError(f"seed finished but the demo mix is incomplete: {', '.join(missing)}")
 
 
+def seed_step(state: dict, strict: bool = True) -> None:
+    """Seed with replay (so the seeded rows are always the same), then switch the API to
+    live Claude extraction if DEMO_REPLAY=0 asked for it and a key is there."""
+    set_api_extractor(state, "replay")
+    run_seed(state, strict=strict)
+    set_api_extractor(state, state.get("extractor", "replay"))
+
+
+def reset_step(state: dict) -> None:
+    """`up`'s reset: stop an older demo's services (the next step restarts them), then clear."""
+    for name in reversed(SERVICES):
+        if stop_service(name):
+            say(f"    stopped the previous demo {name}")
+    if state.get("pg_managed") is False:
+        say(f"    DATABASE_URL is not the demo Postgres: not clearing {redact(state['database_url'])} "
+            "(run `make demo-reset` once the demo is up to clear it)")
+    else:
+        reset_data(state["database_url"])
+    stage_fresh_fax(state)
+
+
 def cmd_up(args) -> int:
     ensure_dirs()
     state = load_state()
     state["ports"] = ports()
+    state["seed_profile"] = "full" if args.full_seed else "small"
+    state.pop("fresh_fax", None)
     if ports() != DEFAULT_PORTS:
         say(f"ports (non-default): {ports()}")
+    state["extractor"] = choose_extractor()
+    say(f"seed: {state['seed_profile']} profile   extraction: " + (
+        "replay (recorded Claude run, evals/extraction_eval.json, REPLAY_PACE_S=12)"
+        if state["extractor"] == "replay" else "live Claude (DEMO_REPLAY=0)"))
     failures: list[str] = []
     t_all = time.monotonic()
+    first_extractor = "replay" if not args.skip_seed else state["extractor"]
     steps = [
         ("toolchain", lambda: check_toolchain()),
         ("database", lambda: state.__setitem__("database_url", resolve_database(state))),
         ("bootstrap", lambda: bootstrap(state["database_url"])),
         ("corpus", build_corpus),
+        ("reset", (lambda: say("    skipped (--skip-seed keeps the data as it is)")) if args.skip_seed
+         else (lambda: reset_step(state))),
         ("RIS fault pick", lambda: pick_fault(state)),
-        ("services", lambda: failures.extend(
-            start_services(state, service_specs(state["database_url"], state.get("ris_fault_last_names", ""))))),
-        ("seed", (lambda: say("    skipped (--skip-seed)")) if args.skip_seed else (lambda: run_seed(state))),
+        ("services", lambda: failures.extend(start_services(state, service_specs(
+            state["database_url"], state.get("ris_fault_last_names", ""), first_extractor)))),
+        ("seed", (lambda: say("    skipped (--skip-seed)")) if args.skip_seed
+         else (lambda: seed_step(state, strict=state.get("pg_managed") is not False))),
     ]
     for i, (name, fn) in enumerate(steps, 1):
         say(f"[{i}/{len(steps) + 1}] {name}")
@@ -633,6 +823,45 @@ def cmd_up(args) -> int:
         return 1
     say("")
     say(f"Demo is up. Open {WEB_URL}/queue")
+    say_fresh_fax(state)
+    return 0
+
+
+def say_fresh_fax(state: dict) -> None:
+    if state.get("fresh_fax"):
+        say(f"Fresh fax to upload: {state['fresh_fax']}")
+        say("    (keep the file name: replay finds the recorded extraction by it)")
+    say("Back to this exact state: make demo-reset")
+
+
+def cmd_reset(args) -> int:
+    """A running demo back to its seeded state, without re-bootstrapping or restarting the API."""
+    t_all = time.monotonic()
+    state = load_state()
+    if not state.get("database_url") or not state.get("services") or service_pid("api") is None \
+            or http_get(f"{API_URL}/health")[0] != 200:
+        raise DemoError(f"the demo is not running (no API answering {API_URL}/health); start it with `make demo`")
+    state["seed_profile"] = "full" if args.full_seed else "small"
+    say(f"resetting the demo at {API_URL} to the {state['seed_profile']} seed")
+    steps = [
+        ("in-flight referrals", lambda: wait_until_settled()),
+        ("clear", lambda: (reset_data(state["database_url"]), stage_fresh_fax(state))),
+        ("RIS", lambda: (pick_fault(state), restart_ris(state))),
+        ("seed", lambda: seed_step(state)),
+    ]
+    try:
+        for i, (name, fn) in enumerate(steps, 1):
+            say(f"[{i}/{len(steps)}] {name}")
+            t = time.monotonic()
+            fn()
+            say(f"    ({time.monotonic() - t:.1f}s)")
+    finally:
+        save_state(state)
+    if service_pid("web") is None:
+        say("WARNING: the web dev server is not running; `make demo` starts it")
+    say("")
+    say(f"Demo reset in {time.monotonic() - t_all:.0f}s. Open {WEB_URL}/queue")
+    say_fresh_fax(state)
     return 0
 
 
@@ -672,6 +901,11 @@ def cmd_status(_args) -> int:
         say(f"database  {redact(state['database_url'])}")
     if state.get("ris_fault_last_names"):
         say(f"RIS_FAULT_LAST_NAMES={state['ris_fault_last_names']}")
+    if state.get("seed_profile"):
+        api_env = state.get("services", {}).get("api", {}).get("env", {})
+        say(f"seed      {state['seed_profile']} profile   EXTRACTOR={api_env.get('EXTRACTOR', '?')}")
+    if state.get("fresh_fax"):
+        say(f"fresh fax {state['fresh_fax']}")
     return 0
 
 
@@ -736,10 +970,13 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     up = sub.add_parser("up", help="bring up DB + bootstrap + corpus + RIS/API/web + seed")
     up.add_argument("--keep-going", action="store_true", help="run every step even after a failure")
-    up.add_argument("--skip-seed", action="store_true")
+    up.add_argument("--skip-seed", action="store_true", help="no reset and no seed: keep the data as it is")
+    up.add_argument("--full-seed", action="store_true",
+                    help="seed the 57-referral mix (rejections, an RIS AE, an RIS-down error) instead of 8")
     for name in ("api", "web", "ris", "pg"):
-        up.add_argument(f"--{name}-port", type=int, default=None,
-                        help=f"default {DEFAULT_PORTS[name]} (CONTRACTS section 1)")
+        up.add_argument(f"--{name}-port", type=int, default=None, help=f"default {DEFAULT_PORTS[name]}")
+    reset = sub.add_parser("reset", help="put a running demo back to its seeded state (no re-bootstrap)")
+    reset.add_argument("--full-seed", action="store_true", help="reset to the 57-referral mix instead of 8")
     sub.add_parser("stop", help="stop the services and the demo Postgres")
     sub.add_parser("status")
     sub.add_parser("clean", help="stop, then delete .demo/")
@@ -764,8 +1001,8 @@ def main(argv=None) -> int:
         chosen = dict(DEFAULT_PORTS)
         chosen.update({k: getattr(args, f"{k}_port") for k in DEFAULT_PORTS if getattr(args, f"{k}_port")})
     set_ports(**chosen)
-    fn = {"up": cmd_up, "stop": cmd_stop, "status": cmd_status, "clean": cmd_clean, "pg-up": cmd_pg_up, "pg-stop": cmd_pg_stop,
-          "pg-url": cmd_pg_url, "bootstrap": cmd_bootstrap}[args.cmd]
+    fn = {"up": cmd_up, "reset": cmd_reset, "stop": cmd_stop, "status": cmd_status, "clean": cmd_clean,
+          "pg-up": cmd_pg_up, "pg-stop": cmd_pg_stop, "pg-url": cmd_pg_url, "bootstrap": cmd_bootstrap}[args.cmd]
     try:
         return fn(args)
     except DemoError as exc:
