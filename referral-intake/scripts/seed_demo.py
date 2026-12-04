@@ -1,8 +1,17 @@
 """Seed the demo through the HTTP API (CONTRACTS sections 5 and 12).
 
-    python -m scripts.seed_demo [--api http://127.0.0.1:8000] [--corpus corpus/out]
+    python -m scripts.seed_demo [--small | --full] [--api http://127.0.0.1:8300] [--corpus corpus/out]
 
-What it produces, from the 60 corpus faxes:
+Two profiles. `make demo` seeds the small one unless DEMO_ARGS=--full-seed; `make seed`
+uses whichever the running demo was started with (SEED_ARGS=--full / --small to choose).
+
+The small profile (seed_small, the default; a queue that fits one screen for recording):
+8 faxes from SMALL_PROFILE, uploaded in a fixed order at pace_s=0: 3 auto-approved and
+sent (AA), 1 approved by a reviewer and sent (AA), 1 rejected, 3 left in needs_review
+(one STAT, exactly one held for prior auth). No RIS faults. FRESH_FAX is never seeded:
+make demo stages it in demo-drop/ for a live upload.
+
+The full profile (seed), from the 60 corpus faxes:
   * every fax except the held-back ones (referral_013, _040, _057 by default;
     the live demo uploads those) is uploaded with pace_s=0, and each upload is
     polled until it settles (needs_review / sent_to_ris / ris_error / rejected /
@@ -42,11 +51,32 @@ from scripts.common import ROOT, ensure_importable  # noqa: E402
 
 ensure_importable()
 
-DEFAULT_API = "http://127.0.0.1:8000"
+DEFAULT_API = "http://127.0.0.1:8300"
 CORPUS = ROOT / "corpus" / "out"
 HOLD_BACK = ("referral_013", "referral_040", "referral_057")
 SETTLED = ("needs_review", "sent_to_ris", "ris_error", "rejected", "failed")
 REJECT_N, RIS_DOWN_N, APPROVE_N = 4, 2, 2
+
+# The small profile: (fax, what the seed does once it settles, the status it must end in).
+# Picked from corpus/out/ground_truth.json and how each fax settles under EXTRACTOR=replay
+# (the gate in app/gate.py over the replayed extraction, the 271 and the auth rules). Every
+# patient last name is distinct, nothing here can reach ris_error, and exactly one referral
+# stays held for prior auth. The upload order is fixed, so created_at order is too.
+SMALL_PROFILE: tuple[tuple[str, str | None, str], ...] = (
+    ("referral_036", None, "sent_to_ris"),       # Kestrel    routine  auto-approved -> AA
+    ("referral_024", None, "sent_to_ris"),       # Nakamura   routine  out-of-network, auto-approved -> AA
+    ("referral_026", "approve", "sent_to_ris"),  # Delacroix  routine  prior auth; a reviewer approves -> AA
+    ("referral_015", "reject", "rejected"),      # Whitfield  routine  eligibility: terminated -> rejected
+    ("referral_056", None, "sent_to_ris"),       # Coleridge  urgent   auto-approved -> AA
+    ("referral_042", None, "needs_review"),      # Sorensen   routine  eligibility: not found
+    ("referral_059", None, "needs_review"),      # Barrera    urgent   prior auth: missing prior_imaging, ...
+    ("referral_008", None, "needs_review"),      # Ramirez    STAT     eligibility: terminated
+)
+# The fax the presenter uploads live (make demo copies it to demo-drop/). Ferreira, urgent:
+# the 271 says active in network, the gate holds it for a human (prior auth: missing
+# prior_imaging; no error flags), and Approve sends the ORM, which the RIS answers AA.
+# It is in HOLD_BACK, so the full profile never seeds it either.
+FRESH_FAX = "referral_057"
 
 
 class SeedError(RuntimeError):
@@ -311,13 +341,7 @@ def _wait_ris(api: Api, want: str, timeout: float, sleep) -> bool:
         sleep(0.25)
 
 
-def seed(api: Api, corpus_dir: Path = CORPUS, *, ris: RisControl | None = None,
-         hold_back=HOLD_BACK, fault_names=(), n_reject: int = REJECT_N, n_down: int = RIS_DOWN_N,
-         n_approve: int = APPROVE_N, timeout: float = 180.0, log=print) -> Report:
-    report = Report()
-    sleep = api.sleep
-    fault = {n.strip().lower() for n in fault_names if n and n.strip()}
-
+def _check_health(api: Api, log) -> dict:
     health = api.health()
     log(f"API {api.base}: pipeline={health.get('pipeline')} extractor={health.get('extractor')} "
         f"ris={health.get('ris')} db={health.get('db')}")
@@ -328,6 +352,112 @@ def seed(api: Api, corpus_dir: Path = CORPUS, *, ris: RisControl | None = None,
                         "(make demo does; logs in .demo/logs/ris.log)")
     if health.get("extractor") != "replay":
         log(f"  note: EXTRACTOR={health.get('extractor')}; the mix below was planned for replay")
+    return health
+
+
+def _reasons(rec: dict) -> list[str]:
+    return list(rec.get("review_reasons") or [])
+
+
+def _held_for_prior_auth(rec: dict) -> bool:
+    return rec.get("status") == "needs_review" and any(r.startswith("prior auth:") for r in _reasons(rec))
+
+
+def seed_small(api: Api, corpus_dir: Path = CORPUS, *, profile=SMALL_PROFILE, strict: bool = False,
+               timeout: float = 180.0, log=print) -> Report:
+    """The small profile. Idempotent: a fax already in the API is not uploaded again and a
+    reviewer action only runs while its referral is still in needs_review. strict=True (right
+    after a reset) also fails when the queue holds anything besides the profile."""
+    report = Report()
+    _check_health(api, log)
+    corpus_dir = Path(corpus_dir)
+    names = [f"{stem}.pdf" for stem, _, _ in profile]
+    absent = [n for n in names if not (corpus_dir / n).exists()]
+    if absent:
+        raise SeedError(f"{', '.join(absent)} not in {corpus_dir}: run "
+                        "`python corpus/generate_faxes.py --seed 42 --count 60`")
+
+    ids = {s.get("source_name"): s["id"] for s in api.list()}
+    todo = [n for n in names if n not in ids]
+    report.already_present = [n for n in names if n in ids]
+    log(f"small profile: uploading {len(todo)} of {len(names)} faxes ({len(report.already_present)} already present)")
+    for i, name in enumerate(todo, 1):
+        t0 = time.monotonic()
+        rec = api.wait(api.upload(corpus_dir / name, pace_s=0.0)["id"], timeout=timeout)
+        ids[name] = rec["id"]
+        ack = (rec.get("order") or {}).get("ack_code")
+        log(f"  [{i}/{len(todo)}] {name} -> {rec['id']} {rec['status']}" + (f" ({ack})" if ack else "")
+            + f"  {time.monotonic() - t0:.1f}s")
+        if rec["status"] == "failed":
+            report.failed_uploads.append(name)
+            log(f"         error: {rec.get('error')}")
+        report.uploaded.append(name)
+
+    for (stem, action, _), name in zip(profile, names):
+        rec = api.get(ids[name]) if action else None
+        if rec is None or rec["status"] != "needs_review":
+            continue
+        who = _last(rec).title()
+        if action == "approve":
+            out = api.approve(rec["id"], note="demo seed: prior imaging confirmed on file")
+            report.approved.append(f"{name} ({rec['id']})")
+            log(f"approved {name} ({who}) -> {out['status']} ({(out.get('order') or {}).get('ack_code')})")
+        elif action == "reject":
+            why = rejection_reason(rec)
+            reason = why[1] if why else "Returned to the referring office; the referral can't be scheduled as sent."
+            out = api.reject(rec["id"], reason)
+            report.rejected.append(f"{name} ({rec['id']})")
+            log(f"rejected {name} ({who}) -> {out['status']}: {reason}")
+
+    summaries = api.list()
+    report.counts = dict(Counter(s["status"] for s in summaries))
+    final = {name: api.get(ids[name]) for name in names}
+    log("")
+    log(f"  {'fax':<17}{'patient':<12}{'urgency':<9}{'status':<14}reason / ACK")
+    wrong = []
+    for (stem, _, want), name in zip(profile, names):
+        rec = final[name]
+        ack = (rec.get("order") or {}).get("ack_code")
+        urgency = (rec.get("referral") or {}).get("urgency") or "-"
+        detail = f"ACK {ack}" if rec["status"] == "sent_to_ris" else "; ".join(_reasons(rec)) or "-"
+        log(f"  {name:<17}{_last(rec).title():<12}{urgency:<9}{rec['status']:<14}{detail}")
+        if rec["status"] != want or (want == "sent_to_ris" and ack != "AA"):
+            wrong.append(f"{name} is {rec['status']}" + (f" ({ack})" if ack else "") + f", expected {want}")
+    others = sorted(s.get("source_name") or s["id"] for s in summaries if s.get("source_name") not in names)
+    recs = list(final.values())
+    sent = [r for r in recs if r["status"] == "sent_to_ris" and (r.get("order") or {}).get("ack_code") == "AA"]
+    review = [r for r in recs if r["status"] == "needs_review"]
+    stat = [r for r in recs if ((r.get("referral") or {}).get("urgency") or "").lower() == "stat"]
+    prior_auth = [r for r in recs if _held_for_prior_auth(r)]
+    bad = [s for s in summaries if s["status"] in ("ris_error", "failed")]
+    report.checks = [
+        ("every profile fax in its planned state", not wrong, "; ".join(wrong) or f"{len(names)} referrals"),
+        ("approved and sent (AA) >= 2", len(sent) >= 2, f"{len(sent)}"),
+        ("needs review >= 2", len(review) >= 2, f"{len(review)}"),
+        ("STAT urgency >= 1", len(stat) >= 1, f"{len(stat)}"),
+        ("held for prior auth == 1", len(prior_auth) == 1, f"{len(prior_auth)}"),
+        ("no ris_error / failed", not bad, ", ".join(f"{s.get('source_name')}={s['status']}" for s in bad) or "none"),
+    ]
+    if strict:
+        report.checks.append(("nothing else in the queue", not others, ", ".join(others) or "none"))
+    elif others:
+        log(f"  note: {len(others)} other referral(s) in the queue, not from the seed: {', '.join(others)}")
+    log("")
+    log("status counts: " + ", ".join(f"{k}={v}" for k, v in sorted(report.counts.items()))
+        + f"  (total {len(summaries)})")
+    for name, ok, detail in report.checks:
+        log(f"  [{'ok' if ok else 'MISSING'}] {name}: {detail}")
+    return report
+
+
+def seed(api: Api, corpus_dir: Path = CORPUS, *, ris: RisControl | None = None,
+         hold_back=HOLD_BACK, fault_names=(), n_reject: int = REJECT_N, n_down: int = RIS_DOWN_N,
+         n_approve: int = APPROVE_N, timeout: float = 180.0, log=print) -> Report:
+    report = Report()
+    sleep = api.sleep
+    fault = {n.strip().lower() for n in fault_names if n and n.strip()}
+
+    _check_health(api, log)
 
     faxes = sorted(Path(corpus_dir).glob("referral_*.pdf"))
     if not faxes:
@@ -466,6 +596,11 @@ def _default_ris_control():
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Seed the demo through the HTTP API.")
+    which = ap.add_mutually_exclusive_group()
+    which.add_argument("--small", dest="profile", action="store_const", const="small",
+                       help="the 8-referral recording profile (default unless the demo was started with --full-seed)")
+    which.add_argument("--full", dest="profile", action="store_const", const="full",
+                       help="the 57-referral mix with rejections, an RIS AE and an RIS-down error")
     ap.add_argument("--api", default=None, help=f"API base URL (default: the demo's, normally {DEFAULT_API})")
     ap.add_argument("--corpus", default=str(CORPUS), help="directory with referral_NNN.pdf")
     ap.add_argument("--hold-back", default=",".join(HOLD_BACK), help="comma list of faxes to leave for the live demo")
@@ -491,13 +626,18 @@ def main(argv=None) -> int:
     if fault is None:
         fault = state.get("ris_fault_last_names", "")
     hold = tuple(h.strip().removesuffix(".pdf") for h in args.hold_back.split(",") if h.strip())
+    profile = args.profile or state.get("seed_profile") or "small"
     t0 = time.monotonic()
     with httpx.Client(base_url=args.api, timeout=httpx.Timeout(60.0, connect=5.0)) as client:
         try:
-            report = seed(Api(client), Path(args.corpus), ris=ris, hold_back=hold,
-                          fault_names=fault.split(","), n_reject=args.reject, n_down=args.ris_down,
-                          n_approve=args.approve, timeout=args.timeout,
-                          log=lambda m: print(m, flush=True))
+            if profile == "small":
+                report = seed_small(Api(client), Path(args.corpus), timeout=args.timeout,
+                                    log=lambda m: print(m, flush=True))
+            else:
+                report = seed(Api(client), Path(args.corpus), ris=ris, hold_back=hold,
+                              fault_names=fault.split(","), n_reject=args.reject, n_down=args.ris_down,
+                              n_approve=args.approve, timeout=args.timeout,
+                              log=lambda m: print(m, flush=True))
         except SeedError as exc:
             print(f"seed: FAILED: {exc}", file=sys.stderr, flush=True)
             return 2

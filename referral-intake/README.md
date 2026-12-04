@@ -34,7 +34,8 @@ Recorded by Playwright: [`docs/gates/demo.webm`](../docs/gates/demo.webm). The s
 
 ```bash
 cd referral-intake
-make demo          # fresh clone -> running app with 57 seeded referrals; prints the URL
+make demo          # fresh clone -> running app with 8 seeded referrals; prints the URL and a fax to upload
+make demo-reset    # a running demo back to exactly that state in a few seconds (no re-bootstrap)
 make demo-stop     # stops everything, including the demo Postgres
 ```
 
@@ -44,12 +45,16 @@ make demo-stop     # stops everything, including the demo Postgres
 3. Starts a project-local Postgres with pgvector, TCP-only on `127.0.0.1:55432`, data in `.demo/`.
 4. Bootstraps: tables, the policy index, LangGraph checkpoint tables.
 5. Generates the corpus.
-6. Starts the RIS (:2575), the API (:8000, `PIPELINE=graph EXTRACTOR=replay`) and the web UI (:5173).
-7. Seeds a realistic mix: auto-approved and sent; needs review; rejected; an RIS `AE` rejection; and an RIS-down error you can retry from the Orders screen.
+6. Clears any earlier referrals (and their sends, traces, checkpoints, RIS orders and uploads; the policy index stays), so every run starts from the same state.
+7. Starts the RIS (:2575), the API (:8300, `PIPELINE=graph EXTRACTOR=replay`) and the web UI (:4300).
+8. Seeds 8 referrals for recording (`SMALL_PROFILE` in `scripts/seed_demo.py`): 4 sent to the RIS with `MSA|AA` (one approved by a reviewer), 1 rejected, and 3 needing review, one of them STAT and exactly one held for prior auth. `make demo DEMO_ARGS=--full-seed` seeds the earlier 57-referral mix instead (rejections, an RIS `AE`, an RIS-down error to retry); `make demo-reset RESET_ARGS=--full-seed` resets to it.
+9. Copies a fresh fax to `demo-drop/referral_057.pdf` and prints its path. Upload it from the queue with its name unchanged: the extraction replays (~11 s), the 271 shows active coverage, it stops in review for prior auth, and Approve sends the ORM, which the RIS answers `MSA|AA`.
 
 **Prerequisites:** Python 3.12+, Node 20+, `tesseract`, `poppler`, and the PostgreSQL 16 server binaries with the `pgvector` extension (macOS: `brew install postgresql@16 pgvector tesseract poppler`). Docker is not needed; `docker-compose.yml` (Postgres only) is an untested alternative.
 
 **Busy ports:** `make demo DEMO_ARGS="--api-port 8090 --web-port 5190"` (also `--ris-port`, `--pg-port`). `DEMO_ARGS=--keep-going` runs every step and lists every failure.
+
+**`DEMO_REPLAY`:** `1` (the default) replays the recorded extractions below at their real pace (≤12 s a fax). `make demo DEMO_REPLAY=0` uses live Claude if `ANTHROPIC_API_KEY` is in the environment, and otherwise warns and replays. The seed always replays.
 
 **No API key is needed.** `EXTRACTOR=replay` serves the committed real Claude run (`evals/extraction_eval.json`): genuine predictions, confidences and mistakes, with boxes from the corpus generator. It only knows the 60 corpus faxes. For anything else, set `EXTRACTOR=claude` and `ANTHROPIC_API_KEY`.
 
@@ -221,7 +226,7 @@ A **false approval** is a referral the gate auto-approved even though at least o
 | 95.7%, 13/19, per-field scores and misses, $0.0145, $0.8724, tokens, 10.3 / 12.8 / 10.6 s | `evals/extraction_eval.json` |
 | Hit@1, auto-approved, false approvals, pipeline latency, per-node timings, the "3 vs 1" analysis | `evals/benchmark_v1_v2.json` (+ `.md`) |
 | GT defects, 45 changed files, 1,270 identical values, 50 identical pages | `evals/GT_NOTES.md`, `evals/gt_changes.json`, `tests/test_corpus_truth.py` |
-| 57 seeded referrals and their mix | `scripts/seed_demo.py` output at `make demo` (not a committed number) |
+| 8 seeded referrals (57 with `--full-seed`) and their mix | `scripts/seed_demo.py` output at `make demo` (not a committed number) |
 
 ---
 
