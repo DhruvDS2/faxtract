@@ -110,6 +110,16 @@ export function WhyItStopped({ record, reasons, blocking, onGo }: Props) {
     );
   }
 
+  // Approved after it stopped: the same block, now saying how it ended, so approving
+  // doesn't make the fields jump up and the reasons stay readable afterwards.
+  const approval = [...record.reviews].reverse().find((x) => x.action === "approve");
+  if (approval && reasons.length > 0 && (record.status === "approved" || record.status === "sent_to_ris"))
+    return (
+      <Section title="Approved after review">
+        <ReasonList reasons={reasons} onGo={onGo} />
+      </Section>
+    );
+
   if (record.status === "failed")
     return (
       <Section title="Why it stopped">

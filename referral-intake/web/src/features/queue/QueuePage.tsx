@@ -17,6 +17,7 @@ import { DEFAULT_SORT, NO_PAYOR, columns, type QueueRow, type QueueTableMeta } f
 import { QuickAction } from "./QuickAction";
 import { queueMemory } from "@/lib/queueMemory";
 import { StatusTabs, type StatusTab } from "./StatusTabs";
+import { FaxDropZone } from "./FaxDropZone";
 import { UploadButton } from "./UploadButton";
 import { useNow } from "./useNow";
 
@@ -255,6 +256,7 @@ export function QueuePage() {
   return (
     <div className="flex h-full flex-col">
       <PageHeader divider={false} title={title} status={headerStatus} meta={metaText} actions={<UploadButton />} />
+      <FaxDropZone />
 
       <div className="flex h-10 shrink-0 items-end gap-6 border-b border-border px-6">
         <StatusTabs

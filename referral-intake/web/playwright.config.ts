@@ -1,6 +1,6 @@
 import { defineConfig, devices } from "@playwright/test";
 
-// Runs against a live demo (make demo): web on :5173, API on :8000.
+// Runs against a live demo (make demo): web on :4300, API on :8300.
 // E2E_BASE_URL overrides. Artifacts: docs/gates/screens (screenshots) and
 // test-results/ (video, traces; gitignored).
 export default defineConfig({
@@ -11,7 +11,7 @@ export default defineConfig({
   workers: 1,
   reporter: [["list"]],
   use: {
-    baseURL: process.env.E2E_BASE_URL ?? "http://127.0.0.1:5173",
+    baseURL: process.env.E2E_BASE_URL ?? "http://127.0.0.1:4300",
     viewport: { width: 1440, height: 900 },
     trace: "retain-on-failure",
     ...devices["Desktop Chrome"],
@@ -23,5 +23,7 @@ export default defineConfig({
     { name: "videos", testMatch: /design-videos\.spec\.ts/, use: { video: { mode: "on", size: { width: 1440, height: 900 } }, viewport: { width: 1440, height: 900 } } },
     { name: "perf", testMatch: /perf\.spec\.ts/, use: { viewport: { width: 1440, height: 900 } } },
     { name: "states", testMatch: /states\.spec\.ts/, use: { viewport: { width: 1440, height: 900 } } },
+    // the short recording take, at the recording size
+    { name: "take", testMatch: /take\.spec\.ts/, use: { video: { mode: "on", size: { width: 1600, height: 1000 } }, viewport: { width: 1600, height: 1000 } } },
   ],
 });
