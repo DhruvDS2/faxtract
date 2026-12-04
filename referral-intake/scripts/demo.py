@@ -650,18 +650,22 @@ def wait_until_settled(timeout: float = 45.0) -> None:
     import httpx
 
     deadline = time.monotonic() + timeout
+    said = None
     while True:
         try:
             rows = httpx.get(f"{API_URL}/referrals", timeout=10).json()
         except (httpx.HTTPError, ValueError) as exc:
             raise DemoError(f"GET {API_URL}/referrals failed: {exc}") from exc
-        busy = [r.get("source_name") or r["id"] for r in rows if r.get("status") == "processing"]
+        busy = sorted(r.get("source_name") or r["id"] for r in rows if r.get("status") == "processing")
         if not busy:
+            say("    none" if said is None else "    settled")
             return
         if time.monotonic() > deadline:
             raise DemoError(f"still processing after {timeout:.0f}s: {', '.join(busy)}; try again in a moment")
-        say(f"    waiting for {len(busy)} referral(s) still in the pipeline: {', '.join(busy)}")
-        time.sleep(1.0)
+        if busy != said:
+            say(f"    waiting for {len(busy)} referral(s) still in the pipeline: {', '.join(busy)}")
+            said = busy
+        time.sleep(0.5)
 
 
 def _libpq_url(url: str) -> str:
