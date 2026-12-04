@@ -3,7 +3,7 @@
 #   make demo         fresh clone -> .venv + pip install -e .[dev], npm ci, demo Postgres, bootstrap,
 #                     corpus, RIS :2575 + API :8300 + web :4300; clears old referrals, seeds 8
 #                     (DEMO_ARGS=--full-seed: the 57-referral mix), stages a fax in demo-drop/; prints the URL
-#   make demo-reset   put the running demo back to exactly that state (no re-bootstrap, ~10 s)
+#   make demo-reset   put the running demo back to exactly that state (no re-bootstrap; ~5 s)
 #   make demo-stop    stop everything the demo started, including its Postgres
 #   make demo-status  what is running
 #   make demo-clean   demo-stop, then delete .demo/ (database, logs, uploads, RIS orders)
