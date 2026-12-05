@@ -357,7 +357,7 @@ const page = 612; // tokens-allow: react-pdf renders the page at a pixel width
 - **Dates:** relative in the queue ("12m ago", with an absolute tooltip); `2026-11-23 14:05` on detail screens.
 
 ## References (details.so; motion and layout only, never colours, logos or text)
-Verified in `docs/design/refs/README.md`.
+
 
 | Slot | Reference | Used for |
 |---|---|---|

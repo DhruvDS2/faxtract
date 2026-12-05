@@ -17,7 +17,7 @@ This README is the source of truth for the project. Every number below comes fro
 
 ## Demo in 90 seconds
 
-Recorded by Playwright: [`docs/gates/demo.webm`](../docs/gates/demo.webm). The script is `web/e2e/demo.spec.ts`; screenshots of every screen are in [`docs/gates/screens/`](../docs/gates/screens/).
+Recorded by Playwright: [`docs/gates/demo.webm`](../docs/gates/demo.webm). The script is `web/e2e/demo.spec.ts`.
 
 1. **Upload a fax** (`referral_013.pdf`) from the queue. The app opens the **Pipeline graph**.
 2. **The nodes light up:**
