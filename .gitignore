@@ -15,3 +15,6 @@ build/
 
 # lane worktrees for orchestrated runs
 .worktrees/
+
+# local demo recordings (raw takes for the portfolio clip)
+demo/

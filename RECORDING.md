@@ -1,0 +1,5 @@
+- **Start:** `cd referral-intake && make demo`, then open http://localhost:4300/queue at 1600×1000 (8 seeded referrals, All tab). Open Delacroix once and press Back, so its row is already highlighted: that's frame 0. Rest the cursor bottom-right.
+- **Money moment (3–4 s loop):** hover, then click the patient name **Delacroix, Rowan**. In ~0.3 s the referral opens: the fax on the left, the extracted fields, and a results row reading **Active · in network · Prior imaging · ORM sent · ACK AA**, under the header **Sent to RIS · ACK AA**.
+- **Get back:** browser Back (⌘[). The queue returns to the same first frame. Nothing changes state, so takes can repeat without a reset.
+- **Poster:** the Delacroix referral about 1 s after the click: fax, fields, eligibility ✓ and ORM/ACK AA all on screen.
+- **Reset:** `cd referral-intake && make demo-reset` (~3 s): back to the same 8 referrals, with a fresh fax staged in `referral-intake/demo-drop/referral_057.pdf`.
